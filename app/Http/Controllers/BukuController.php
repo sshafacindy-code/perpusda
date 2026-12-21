@@ -9,7 +9,9 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
@@ -19,10 +21,65 @@ class BukuController extends Controller
 
     private const FOLDER_COVER = 'buku/cover';
 
-    public function index(): View
+    public function index(Request $request): View
     {
+        $validator = Validator::make($request->query(), [
+            'q' => ['nullable', 'string', 'max:100'],
+            'genre_id' => ['nullable', 'integer', Rule::exists('genres', 'id')],
+            'harga_min' => ['nullable', 'integer', 'min:0'],
+            'harga_max' => array_merge(
+                ['nullable', 'integer', 'min:0'],
+                filled($request->query('harga_min')) ? ['gte:harga_min'] : []
+            ),
+        ], [
+            'q.max' => 'Kata kunci maksimal :max karakter.',
+            'genre_id.integer' => 'Genre tidak valid.',
+            'genre_id.exists' => 'Genre yang dipilih tidak ditemukan.',
+            'harga_min.integer' => 'Harga minimum harus berupa bilangan bulat.',
+            'harga_min.min' => 'Harga minimum tidak boleh negatif.',
+            'harga_max.integer' => 'Harga maksimum harus berupa bilangan bulat.',
+            'harga_max.min' => 'Harga maksimum tidak boleh negatif.',
+            'harga_max.gte' => 'Harga maksimum tidak boleh lebih kecil daripada harga minimum.',
+        ]);
+
+        $filter = $validator->fails() ? [] : $validator->validated();
+
+        $kataKunci = trim((string) ($filter['q'] ?? ''));
+        $genreId = $filter['genre_id'] ?? null;
+        $hargaMin = $filter['harga_min'] ?? null;
+        $hargaMax = $filter['harga_max'] ?? null;
+
+        $bukuList = Buku::with('genre')
+            ->when($kataKunci !== '', function ($query) use ($kataKunci) {
+                $like = '%'.addcslashes($kataKunci, '\\%_').'%';
+
+                $query->where(function ($query) use ($like) {
+                    $query->where('judul', 'like', $like)
+                        ->orWhere('deskripsi', 'like', $like);
+                });
+            })
+            ->when(filled($genreId), fn ($query) => $query->where('genre_id', $genreId))
+            ->when(filled($hargaMin), fn ($query) => $query->where('harga', '>=', $hargaMin))
+            ->when(filled($hargaMax), fn ($query) => $query->where('harga', '<=', $hargaMax))
+            ->latest()
+            ->orderByDesc('id')
+            ->paginate(9)
+            ->withQueryString();
+
         return view('buku.index', [
-            'bukuList' => Buku::with('genre')->latest()->get(),
+            'bukuList' => $bukuList,
+            'genreList' => Genre::orderBy('name')->get(),
+            'filterAktif' => [
+                'q' => $request->query('q', ''),
+                'genre_id' => $request->query('genre_id', ''),
+                'harga_min' => $request->query('harga_min', ''),
+                'harga_max' => $request->query('harga_max', ''),
+            ],
+            'filterErrors' => $validator->errors(),
+            'adaFilterAktif' => $kataKunci !== ''
+                || filled($genreId)
+                || filled($hargaMin)
+                || filled($hargaMax),
         ]);
     }
 
@@ -120,9 +177,9 @@ class BukuController extends Controller
         return $disk->download($path, $namaFile);
     }
 
-    public function buku(): View
+    public function buku(Request $request): View
     {
-        return $this->index();
+        return $this->index($request);
     }
 
     private function rules(bool $coverWajib): array
